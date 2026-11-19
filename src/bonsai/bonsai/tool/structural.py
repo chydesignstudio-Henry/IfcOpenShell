@@ -18,7 +18,9 @@
 
 from __future__ import annotations
 
+import fractions
 import json
+import math
 from typing import TYPE_CHECKING, Any, Union
 
 import bpy
@@ -27,6 +29,8 @@ import ifcopenshell.api.context
 import ifcopenshell.api.structural
 import ifcopenshell.util.attribute
 import ifcopenshell.util.representation
+import ifcopenshell.util.structural
+import numpy as np
 
 import bonsai.bim.helper
 import bonsai.core.tool
@@ -105,6 +109,170 @@ class Structural(bonsai.core.tool.Structural):
         props = cls.get_structural_props()
         model = tool.Ifc.get().by_id(props.active_structural_analysis_model_id)
         return model
+
+    @classmethod
+    def get_in_plane_components(
+        cls,
+        mode: str,
+        magnitude: float = 0.0,
+        angle: float = 0.0,
+        rise: float = 0.0,
+        run: float = 0.0,
+        direction: str = "UP_RIGHT",
+    ) -> tuple[float, float]:
+        """Get the horizontal and vertical components of a force in a vertical plane.
+
+        :param mode: ANGLE for an angle in degrees above the horizontal, or SLOPE
+            for a rise over a run. Negative angles, rises or runs give downward
+            or leftward components.
+        :param direction: UP_RIGHT, UP_LEFT, DOWN_LEFT or DOWN_RIGHT. The angle or
+            slope is measured from the horizontal towards this quadrant, so that
+            40 degrees UP_LEFT points 140 degrees from +X.
+        :return: The horizontal (X) and vertical (Z) components.
+        """
+        if mode == "ANGLE":
+            x, z = magnitude * math.cos(math.radians(angle)), magnitude * math.sin(math.radians(angle))
+        elif length := math.hypot(rise, run):
+            x, z = magnitude * run / length, magnitude * rise / length
+        else:
+            return 0.0, 0.0
+        sign_x, sign_z = {"UP_RIGHT": (1, 1), "UP_LEFT": (-1, 1), "DOWN_LEFT": (-1, -1), "DOWN_RIGHT": (1, -1)}[
+            direction
+        ]
+        return sign_x * x, sign_z * z
+
+    @classmethod
+    def is_load_case(cls, group: ifcopenshell.entity_instance) -> bool:
+        """Whether a load group is a load case: an IfcStructuralLoadCase, or a load group typed LOAD_CASE, as
+        some programs, such as RFEM, write them"""
+        return group.is_a("IfcStructuralLoadCase") or (
+            group.is_a("IfcStructuralLoadGroup") and group.PredefinedType == "LOAD_CASE"
+        )
+
+    @classmethod
+    def get_load_cases(
+        cls, model: Union[ifcopenshell.entity_instance, None] = None
+    ) -> list[ifcopenshell.entity_instance]:
+        """The load groups loading an analysis model. Without a model, every load case.
+
+        These are the groups the model is loaded by. Some programs, such as RFEM, leave LoadedBy empty: then they
+        are the load cases that no model lists and whose loads are all on items of this model and of no other.
+        A case that could belong to more than one model is left out rather than guessed."""
+        ifc_file = tool.Ifc.get()
+        cases = [g for g in ifc_file.by_type("IfcStructuralLoadGroup") if cls.is_load_case(g)]
+        if model is None:
+            return cases
+        if loaded_by := ifcopenshell.util.structural.get_model_load_groups(model):
+            return loaded_by
+        models = {
+            m: set(ifcopenshell.util.structural.get_model_items(m))
+            for m in ifc_file.by_type("IfcStructuralAnalysisModel")
+        }
+        inferred = []
+        for case in cases:
+            if case.LoadGroupFor:
+                continue
+            activities = ifcopenshell.util.structural.get_group_activities(case)
+            loaded = {ifcopenshell.util.structural.get_activity_item(a) for a in activities} - {None}
+            if loaded and [m for m, items in models.items() if loaded <= items] == [model]:
+                inferred.append(case)
+        return inferred
+
+    @classmethod
+    def get_model_rotation(cls, load: ifcopenshell.entity_instance) -> Union[np.ndarray, None]:
+        """The rotation from the axes of the analysis model a load acts in to Blender's, where they differ. IFC gives
+        global load components in the model's axes, set by its SharedPlacement; RFEM, for one, points Z down."""
+        for activity in tool.Ifc.get().get_inverse(load):
+            if not activity.is_a("IfcStructuralActivity") or activity.GlobalOrLocal == "LOCAL_COORDS":
+                continue
+            rotation = ifcopenshell.util.structural.get_global_axes(activity)
+            return None if np.allclose(rotation, np.eye(3)) else rotation
+        return None
+
+    @classmethod
+    def to_blender_axes(cls, load: ifcopenshell.entity_instance, attributes: dict[str, Any]) -> dict[str, Any]:
+        """Load attributes with their X, Y and Z components turned from the axes of the load's model to Blender's"""
+        return cls.turn_load_attributes(load, attributes, to_model=False)
+
+    @classmethod
+    def to_model_axes(cls, load: ifcopenshell.entity_instance, attributes: dict[str, Any]) -> dict[str, Any]:
+        """Load attributes with their X, Y and Z components turned from Blender's axes to those of the load's model"""
+        return cls.turn_load_attributes(load, attributes, to_model=True)
+
+    @classmethod
+    def turn_load_attributes(
+        cls, load: ifcopenshell.entity_instance, attributes: dict[str, Any], to_model: bool
+    ) -> dict[str, Any]:
+        attributes = dict(attributes)
+        if (rotation := cls.get_model_rotation(load)) is None:
+            return attributes
+        for prefix in ("Force", "Moment"):
+            keys = [f"{prefix}{axis}" for axis in "XYZ"]
+            if any(k in attributes for k in keys):
+                vector = np.array([attributes.get(k) or 0.0 for k in keys])
+                vector = (rotation.T if to_model else rotation) @ vector
+                # A zero the file gave stays one; one it left unset stays unset.
+                given = [attributes.get(k) is not None for k in keys]
+                attributes.update({k: float(v) if (v or g) else None for k, v, g in zip(keys, vector, given)})
+        return attributes
+
+    @classmethod
+    def get_force(cls, load: ifcopenshell.entity_instance) -> tuple[float, float, float]:
+        """A single force load's force, in Blender's axes"""
+        attributes = cls.to_blender_axes(load, {a: getattr(load, a) for a in ("ForceX", "ForceY", "ForceZ")})
+        return tuple(attributes[a] or 0.0 for a in ("ForceX", "ForceY", "ForceZ"))
+
+    @classmethod
+    def get_simple_slope(cls, x: float, z: float, max_denominator: int = 24) -> tuple[float, float]:
+        """Get a rise and run along the in-plane components x and z, as small whole numbers if they make one.
+
+        For example, components of -160 and -120 give a rise of -3 and a run of -4.
+        No force gives a rise and run of 1 and 1.
+        """
+        if not x and not z:
+            return 1.0, 1.0
+        if not x or not z:
+            return (math.copysign(1.0, z) if z else 0.0), (math.copysign(1.0, x) if x else 0.0)
+        exact = abs(z) / abs(x)
+        ratio = fractions.Fraction(exact).limit_denominator(max_denominator)
+        if ratio and math.isclose(float(ratio), exact, rel_tol=1e-6):
+            return math.copysign(ratio.numerator, z), math.copysign(ratio.denominator, x)
+        length = math.hypot(x, z)
+        return z / length, x / length
+
+    @classmethod
+    def get_current_structural_analysis_model(cls) -> Union[ifcopenshell.entity_instance, None]:
+        """Get the model that new structural items and load cases are assigned to.
+
+        Falls back to the only model in the project when none has been chosen.
+        """
+        ifc_file = tool.Ifc.get()
+        if model_id := cls.get_structural_props().current_structural_analysis_model_id:
+            try:
+                model = ifc_file.by_id(model_id)
+                if model.is_a("IfcStructuralAnalysisModel"):
+                    return model
+            except RuntimeError:
+                pass
+        models = ifc_file.by_type("IfcStructuralAnalysisModel")
+        return models[0] if len(models) == 1 else None
+
+    @classmethod
+    def set_current_structural_analysis_model(cls, model: ifcopenshell.entity_instance) -> None:
+        cls.get_structural_props().current_structural_analysis_model_id = model.id()
+
+    @classmethod
+    def assign_to_current_structural_analysis_model(cls, element: ifcopenshell.entity_instance) -> None:
+        if not (model := cls.get_current_structural_analysis_model()):
+            return
+        if element.is_a("IfcStructuralLoadGroup"):
+            ifcopenshell.api.structural.assign_structural_load_group(
+                tool.Ifc.get(), load_groups=[element], structural_analysis_model=model
+            )
+        elif element.is_a("IfcStructuralItem"):
+            ifcopenshell.api.structural.assign_structural_analysis_model(
+                tool.Ifc.get(), products=[element], structural_analysis_model=model
+            )
 
     @classmethod
     def get_ifc_structural_analysis_model_attributes(cls, model: Union[int, None]) -> Union[dict[str, Any], None]:
@@ -264,11 +432,14 @@ class Structural(bonsai.core.tool.Structural):
                     new.bool_value = False if new.is_null else value
                     new.data_type = "boolean"
                     new.enum_value = "IfcBoolean"
+                elif value is None and "IfcBoolean" in enum_items:
+                    new.bool_value = False
+                    new.data_type = "boolean"
+                    new.enum_value = "IfcBoolean"
                 else:
-                    print(value)
                     new.float_value = 0 if new.is_null else value
                     new.data_type = "float"
-                    new.enum_value = next(i for i in enum_items if i != "IfcBoolean")
+                    new.enum_value = next((i for i in enum_items if i != "IfcBoolean"), enum_items[0])
 
     @classmethod
     def export_and_apply_boundary_condition_attributes(

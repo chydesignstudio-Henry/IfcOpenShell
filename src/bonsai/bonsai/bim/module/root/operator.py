@@ -377,6 +377,9 @@ class AssignClass(bpy.types.Operator, tool.Ifc.Operator):
                 elif obj.data is not None:
                     new_obj = tool.Geometry.recreate_object_with_data(obj, None)
 
+            if is_structural:
+                tool.Structural.assign_to_current_structural_analysis_model(element)
+
             # Accomodate existing importers to Blender from other formats that set custom props
             if self.props_to_pset:
                 custom_props = {}
@@ -548,6 +551,10 @@ class AddElement(bpy.types.Operator, tool.Ifc.Operator):
             ifc_context = int(props.contexts or "0") or None
             if ifc_context:
                 ifc_context = tool.Ifc.get().by_id(ifc_context)
+        if representation_template in ("VERTEX", "EDGE", "FACE"):
+            # Structural items' topology is labelled 'Reference', as IfcStructuralItem requires.
+            tool.Structural.ensure_representation_contexts()
+            ifc_context = ifcopenshell.util.representation.get_context(ifc_file, "Model", "Reference", "GRAPH_VIEW")
 
         if representation_template in (
             "EMPTY",
@@ -574,6 +581,8 @@ class AddElement(bpy.types.Operator, tool.Ifc.Operator):
             should_add_representation=False,
         )
         element.Description = props.description or None
+        if element.is_a("IfcStructuralItem"):
+            tool.Structural.assign_to_current_structural_analysis_model(element)
 
         if representation_template == "EMTPY" or not ifc_context:
             pass
@@ -818,7 +827,8 @@ class AddElement(bpy.types.Operator, tool.Ifc.Operator):
             builder = ifcopenshell.util.shape_builder.ShapeBuilder(tool.Ifc.get())
             unit_scale = ifcopenshell.util.unit.calculate_unit_scale(tool.Ifc.get())
             points = [Vector(p) / unit_scale for p in ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0))]
-            representation = builder.get_representation(ifc_context, [builder.face(points)])
+            # Structural surface items need an IfcFaceSurface, whose plane gives their local axes.
+            representation = builder.get_representation(ifc_context, [builder.face_surface(points)])
             ifcopenshell.api.geometry.assign_representation(tool.Ifc.get(), element, representation)
             bonsai.core.geometry.switch_representation(
                 tool.Ifc,
